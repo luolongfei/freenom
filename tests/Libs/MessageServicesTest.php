@@ -3,6 +3,11 @@ declare(strict_types=1);
 
 namespace Luolongfei\Tests\Libs;
 
+use GuzzleHttp\Client;
+use GuzzleHttp\Handler\MockHandler;
+use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Middleware;
+use GuzzleHttp\Psr7\Response;
 use Luolongfei\Libs\Connector\MessageGateway;
 use Luolongfei\Libs\MessageServices\Bark;
 use Luolongfei\Libs\MessageServices\Mail;
@@ -120,6 +125,149 @@ final class MessageServicesTest extends TestCase
 
         $this->assertTrue($serverChan->send('Body', 'Subject'));
         $this->assertStringContainsString('https://sctapi.ftqq.com/send-key.send', $client->calls[0]['url']);
+    }
+
+    public function testServerChanSendRoutesMaxAndSc3EndpointsAndPreservesCase(): void
+    {
+        $cases = [
+            [
+                'sendKey' => '  scx-12345-AbCdEfGhIjKlMnOpQrStUvWx  ',
+                'expectedUrl' => 'https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send',
+            ],
+            [
+                'sendKey' => 'scx-12345678901234567890-TokenCase',
+                'expectedUrl' => 'https://12345678901234567890.max.ft07.com/scx-12345678901234567890-TokenCase.send',
+            ],
+            [
+                'sendKey' => 'sctp12345tAbCdEf',
+                'expectedUrl' => 'https://12345.push.ft07.com/send/sctp12345tAbCdEf.send',
+            ],
+            [
+                'sendKey' => 'SCT12345TAbCdEf',
+                'expectedUrl' => 'https://sctapi.ftqq.com/SCT12345TAbCdEf.send',
+            ],
+            [
+                'sendKey' => 'SCX-12345-AbCdEf',
+                'expectedUrl' => 'https://sctapi.ftqq.com/SCX-12345-AbCdEf.send',
+            ],
+        ];
+
+        foreach ($cases as $case) {
+            $serverChan = $this->makeWithoutConstructor(ServerChan::class);
+            $client = new RecordingClient('{"code":0}');
+
+            $this->setProperty($serverChan, 'sendKey', $case['sendKey']);
+            $this->setProperty($serverChan, 'client', $client);
+
+            $this->assertTrue($serverChan->send("Body\nLine2", 'Subject'));
+            $this->assertCount(1, $client->calls);
+            $this->assertSame('post', $client->calls[0]['method']);
+            $this->assertSame($case['expectedUrl'], $client->calls[0]['url']);
+            $this->assertSame('Subject', $client->calls[0]['options']['form_params']['title']);
+            $this->assertSame("Body\n\nLine2", $client->calls[0]['options']['form_params']['desp']);
+        }
+    }
+
+    public function testServerChanRejectsInvalidMaxAndSc3KeysWithoutFallbackOrLeak(): void
+    {
+        $invalidKeys = [
+            '',
+            '   ',
+            'scx-0-abc',
+            'scx-abc-def',
+            'scx-1-',
+            'scx-1',
+            'scx-0123-abc',
+            'scx-123456789012345678901-abc',
+            'sctpabc',
+            'sctp12345',
+        ];
+
+        foreach ($invalidKeys as $invalidKey) {
+            $serverChan = $this->makeWithoutConstructor(ServerChan::class);
+            $client = new RecordingClient('{"code":0}');
+
+            $this->setProperty($serverChan, 'sendKey', $invalidKey);
+            $this->setProperty($serverChan, 'client', $client);
+
+            try {
+                $serverChan->buildEndpointUrl($invalidKey);
+                $this->fail(sprintf('Expected InvalidArgumentException for key: %s', $invalidKey));
+            } catch (\InvalidArgumentException $e) {
+                if (trim($invalidKey) !== '') {
+                    $this->assertStringNotContainsString($invalidKey, $e->getMessage());
+                }
+            }
+
+            ob_start();
+            try {
+                $result = $serverChan->send('Body', 'Subject');
+            } finally {
+                $output = (string) ob_get_clean();
+            }
+
+            $this->assertFalse($result);
+            $this->assertCount(0, $client->calls);
+            if (trim($invalidKey) !== '') {
+                $this->assertStringNotContainsString($invalidKey, $output);
+            }
+            $this->assertStringNotContainsString('sctapi.ftqq.com', $output);
+        }
+    }
+
+    public function testServerChanSendWithGuzzleMockVerifiesRequestUrlHeadersAndPayload(): void
+    {
+        $history = [];
+        $mock = new MockHandler([
+            new Response(200, ['Content-Type' => 'application/json'], '{"code":0,"message":"","data":{}}'),
+        ]);
+        $stack = HandlerStack::create($mock);
+        $stack->push(Middleware::history($history));
+
+        $serverChan = $this->makeWithoutConstructor(ServerChan::class);
+        $this->setProperty($serverChan, 'sendKey', 'scx-12345-AbCdEfGhIjKlMnOpQrStUvWx');
+        $this->setProperty($serverChan, 'client', new Client(['handler' => $stack]));
+
+        $this->assertTrue($serverChan->send("Line1\nLine2", 'Alert Title'));
+        $this->assertCount(1, $history);
+
+        $request = $history[0]['request'];
+        $this->assertSame('POST', $request->getMethod());
+        $this->assertSame(
+            'https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send',
+            (string) $request->getUri()
+        );
+        $this->assertStringContainsString('application/x-www-form-urlencoded', $request->getHeaderLine('Content-Type'));
+
+        parse_str((string) $request->getBody(), $payload);
+        $this->assertSame('Alert Title', $payload['title']);
+        $this->assertSame("Line1\n\nLine2", $payload['desp']);
+    }
+
+    public function testServerChanRedactsSendKeyWhenClientThrows(): void
+    {
+        $sendKey = 'scx-12345-AbCdEfGhIjKlMnOpQrStUvWx';
+        $serverChan = $this->makeWithoutConstructor(ServerChan::class);
+        $throwingClient = new class {
+            public function post(string $url, array $options): FakeResponse
+            {
+                throw new \RuntimeException(sprintf('POST %s failed with 500', $url));
+            }
+        };
+
+        $this->setProperty($serverChan, 'sendKey', $sendKey);
+        $this->setProperty($serverChan, 'client', $throwingClient);
+
+        ob_start();
+        try {
+            $result = $serverChan->send('Body', 'Subject');
+        } finally {
+            $output = (string) ob_get_clean();
+        }
+
+        $this->assertFalse($result);
+        $this->assertStringNotContainsString($sendKey, $output);
+        $this->assertStringContainsString('***', $output);
     }
 
     public function testTelegramBotEscapesMarkdownV2AndPreservesLinks(): void

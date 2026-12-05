@@ -148,6 +148,41 @@ class ServerChan extends MessageGateway
     }
 
     /**
+     * 根据 SendKey 构建推送接口地址（兼容 Server酱 Max / Server酱³ / Server酱 Turbo）
+     *
+     * @param string|null $sendKey
+     *
+     * @return string
+     * @throws \InvalidArgumentException
+     */
+    public function buildEndpointUrl(?string $sendKey = null): string
+    {
+        $sendKey = trim((string)($sendKey ?? $this->sendKey));
+
+        if ($sendKey === '') {
+            throw new \InvalidArgumentException('ServerChan SendKey cannot be empty');
+        }
+
+        if (str_starts_with($sendKey, 'scx-')) {
+            if (preg_match('/^scx-([1-9][0-9]{0,19})-(.+)$/D', $sendKey, $matches) !== 1) {
+                throw new \InvalidArgumentException('Invalid ServerChan Max SendKey format');
+            }
+
+            return sprintf('https://%s.max.ft07.com/%s.send', $matches[1], $sendKey);
+        }
+
+        if (str_starts_with($sendKey, 'sctp')) {
+            if (preg_match('/^sctp(\d+)t/', $sendKey, $matches) !== 1) {
+                throw new \InvalidArgumentException('Invalid ServerChan 3 SendKey format');
+            }
+
+            return sprintf('https://%s.push.ft07.com/send/%s.send', $matches[1], $sendKey);
+        }
+
+        return sprintf('https://sctapi.ftqq.com/%s.send', $sendKey);
+    }
+
+    /**
      * 送信
      *
      * @param string $content
@@ -181,10 +216,11 @@ class ServerChan extends MessageGateway
         $content .= $commonFooter;
 
         $subject = $subject === '' ? mb_substr($content, 0, 12) . '...' : $subject;
+        $sendKey = trim((string)$this->sendKey);
 
         try {
             $resp = $this->client->post(
-                sprintf('https://sctapi.ftqq.com/%s.send', $this->sendKey),
+                $this->buildEndpointUrl($sendKey),
                 [
                     'form_params' => [
                         'title' => $subject,
@@ -201,7 +237,11 @@ class ServerChan extends MessageGateway
 
             throw new \Exception($resp['message'] ?? lang('100100'));
         } catch (\Exception $e) {
-            system_log(sprintf(lang('100101'), $e->getMessage()));
+            $message = $e->getMessage();
+            if ($sendKey !== '') {
+                $message = str_replace($sendKey, '***', $message);
+            }
+            system_log(sprintf(lang('100101'), $message));
 
             return false;
         }
